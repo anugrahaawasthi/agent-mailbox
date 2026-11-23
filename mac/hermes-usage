@@ -1,0 +1,13 @@
+#!/bin/sh
+# hermes-usage: token use of the sandbox Hermes agent per session, with a what-if Claude Opus API
+# cost column. Runs mac/hermes_usage.py next to this file (also when this file is reached through
+# a symlink, e.g. from ~/.local/bin); all arguments are passed on. See hermes-usage --help.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+exec python3 -I "$(dirname "$self")/hermes_usage.py" "$@"

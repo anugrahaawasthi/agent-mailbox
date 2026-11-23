@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LicenseRef-Pending
 """Self-contained tests: no network, no SSH, no Claude Code. Every mailbox lives in a throwaway
 folder (C75_MAILBOX) and the Mac side runs the mailbox tool locally (AGENT_MAILBOX_LOCAL_TOOL).
+hermes-usage reads a throwaway SQLite database locally (HERMES_USAGE_LOCAL_DB).
 
   python3 -I tests/run_tests.py        prints ok/FAIL per check; exit 1 if any failed
 """
@@ -13,7 +14,9 @@ CLIENT = os.path.join(REPO, 'mac', 'agent_mailbox.py')
 CHANNEL = os.path.join(REPO, 'mac', 'mailbox_channel.py')
 TMP = tempfile.mkdtemp(prefix='agent-mailbox-test-')
 FAILED = []
-for var in [k for k in os.environ if k.startswith('AGENT_MAILBOX_')]:
+USAGE = os.path.join(REPO, 'mac', 'hermes_usage.py')
+USAGE_WRAPPER = os.path.join(REPO, 'mac', 'hermes-usage')
+for var in [k for k in os.environ if k.startswith(('AGENT_MAILBOX_', 'HERMES_USAGE_'))]:
     del os.environ[var]  # the owner's own settings must not leak into the tests
 os.environ['AGENT_MAILBOX_CONFIG'] = os.path.join(TMP, 'no-config.json')
 
@@ -341,11 +344,192 @@ def channel_checks():
        and got[0]['body'] == 'Long\n' + 'w' * 6000 and not got[0]['cc'])
 
 
+# --- 4. hermes-usage ------------------------------------------------------------------------------
+
+def _raises(f, exc):
+    try:
+        f()
+    except exc:
+        return True
+    return False
+
+
+def make_state_db(path):
+    """A small Hermes state.db: the columns hermes_usage.py reads, two sessions, one spanning days."""
+    import sqlite3
+    from datetime import datetime
+    day1_late = datetime(2026, 11, 20, 23, 0).timestamp()
+    day2_noon = datetime(2026, 11, 21, 12, 0).timestamp()
+    con = sqlite3.connect(path)
+    con.executescript('''
+        CREATE TABLE session_model_usage (session_id TEXT, model TEXT, billing_provider TEXT, task TEXT,
+            api_call_count INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL, first_seen REAL,
+            last_seen REAL);
+        CREATE TABLE sessions (id TEXT, display_name TEXT, title TEXT, started_at REAL, ended_at REAL);
+        CREATE TABLE messages (id INTEGER, session_id TEXT, role TEXT, timestamp REAL, token_count INTEGER);''')
+    con.executemany('INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', [
+        ('job-big', 'm', 'custom', '', 4, 1000000, 200000, 10000000, 100000, 50000, 0.0, day1_late, day2_noon),
+        ('job-big', 'm', 'custom', 'approval', 1, 1000, 0, 0, 0, 0, 0.0, day2_noon, day2_noon),
+        ('job-small', 'm', 'custom', '', 2, 2000, 500, 30000, 0, None, 0.0, day2_noon, day2_noon)])
+    con.executemany('INSERT INTO sessions VALUES (?,?,?,?,?)', [
+        ('job-big', None, 'A big job', day1_late, None), ('job-small', 'small', 'A small job', day2_noon, None)])
+    con.executemany('INSERT INTO messages VALUES (?,?,?,?,?)', [
+        (1, 'job-big', 'assistant', day1_late + 60, None), (2, 'job-big', 'tool', day1_late + 70, None),
+        (3, 'job-big', 'assistant', day2_noon - 600, None), (4, 'job-big', 'assistant', day2_noon - 300, None),
+        (5, 'job-big', 'assistant', day2_noon, None)])
+    con.commit()
+    con.close()
+
+
+def usage_checks():
+    print('# hermes-usage (mac/hermes_usage.py)')
+    from datetime import datetime
+    from decimal import Decimal as D
+    sys.path.insert(0, os.path.join(REPO, 'mac'))
+    import hermes_usage as hu
+
+    ok('human numbers: 0, 999, 1.5k, 826k, 23.4M, 21.1M, 1M at the k/M edge',
+       [hu.human(n) for n in (0, 999, 1500, 826000, 23400000, 21088256, 999999)] ==
+       ['0', '999', '1.5k', '826k', '23.4M', '21.1M', '1M'])
+    ok('exact numbers have thousands separators', hu.count(21088256, exact=True) == '21,088,256' and
+       hu.count(21088256) == '21.1M')
+    ok('money: cents, thousands, under a cent, exact to 4 places',
+       hu.money(D('9.354')) == '$9.35' and hu.money(D('1234.5')) == '$1,234.50' and
+       hu.money(D('0.001')) == '<$0.01' and hu.money(D(0)) == '$0.00' and hu.money(D('9.354'), True) == '$9.3540')
+
+    prices = {'input': D('4'), 'output': D('20'), 'cache_read': D('0.2'), 'cache_write': D('5')}
+    u = {'api_call_count': 3, 'input_tokens': 1000000, 'cache_read_tokens': 10000000, 'cache_write_tokens': 100000,
+         'output_tokens': 200000, 'reasoning_tokens': 50000}
+    ok('cost: 1M fresh x $4 + 10M cache read x $0.20 + 100k cache write x $5 + 200k output x $20 = $10.50',
+       hu.opus_cost(u, prices) == D('10.5'))
+    ok('reasoning rule: inside output (the Hermes case), reasoning adds nothing',
+       hu.REASONING_IN_OUTPUT is True and hu.opus_cost(u, prices) == hu.opus_cost(dict(u, reasoning_tokens=0), prices))
+    ok('reasoning rule: if NOT inside output, 50k reasoning x $20 is added ($11.50)',
+       hu.opus_cost(u, prices, reasoning_in_output=False) == D('11.5'))
+    ok('built-in prices are the Opus 5.5 list prices, with source and date',
+       hu.OPUS_PRICES == prices and 'claude-opus-5-5' in hu.OPUS_MODEL and
+       hu.PRICE_SOURCE.startswith('https://platform.claude.com/') and hu.PRICE_CHECKED == '2026-11-23')
+    p, over = hu.load_prices({'output': '25'}, {'HERMES_USAGE_PRICE_INPUT': '5', 'HERMES_USAGE_PRICE_OUTPUT': '9',
+                                                'HERMES_USAGE_PRICE_CACHE_READ': '0.2'})
+    ok('prices: environment overrides, flags win, unchanged values not reported',
+       p['input'] == D('5') and p['output'] == D('25') and p['cache_read'] == D('0.2') and over == ['input', 'output'])
+    ok('prices: nonsense refused', all(_raises(lambda v=v: hu.load_prices({'input': v}, {}), hu.UsageError)
+                                       for v in ('abc', '-1', 'nan', 'inf')))
+
+    canned = json.dumps({'schema': 1, 'now': 1795463000.0, 'usage': [
+        {'session_id': 'c75-a', 'model': 'm', 'task': '', 'api_call_count': 10, 'input_tokens': 5000,
+         'output_tokens': 700, 'cache_read_tokens': 90000, 'cache_write_tokens': 0, 'reasoning_tokens': 300,
+         'first_seen': 100.0, 'last_seen': 200.0},
+        {'session_id': 'c75-a', 'model': 'm', 'task': 'approval', 'api_call_count': 2, 'input_tokens': 400,
+         'output_tokens': None, 'cache_read_tokens': 0, 'cache_write_tokens': None, 'reasoning_tokens': None,
+         'first_seen': 50.0, 'last_seen': 250.0},
+        {'session_id': 'c75-b', 'model': 'm', 'task': '', 'api_call_count': 1, 'input_tokens': 10,
+         'output_tokens': 5, 'cache_read_tokens': 0, 'cache_write_tokens': 0, 'reasoning_tokens': 0,
+         'first_seen': 300.0, 'last_seen': 300.0}],
+        'sessions': {'c75-a': {'display_name': None, 'title': 'A', 'started_at': 50.0, 'ended_at': None}}})
+    data = hu.parse_result(canned)
+    agg = hu.aggregate(data['usage'])
+    a = agg.get('c75-a', {})
+    ok('canned query result: rows parsed, nulls as 0, summed per session',
+       len(data['usage']) == 3 and set(agg) == {'c75-a', 'c75-b'} and a['api_call_count'] == 12 and
+       a['input_tokens'] == 5400 and a['output_tokens'] == 700 and a['reasoning_tokens'] == 300 and
+       a['first_seen'] == 50.0 and a['last_seen'] == 250.0 and data['buckets'] == [])
+    t = hu.total(agg.values())
+    ok('... TOTAL adds every session', t['api_call_count'] == 13 and t['input_tokens'] == 5410)
+    ok('bad query output refused', all(_raises(lambda x=x: hu.parse_result(x), hu.UsageError)
+                                       for x in ('not json', '{"schema": 2, "usage": []}', '[]')))
+    ok('session lookup: id, display name, unique prefix; ambiguous or missing refused',
+       hu.find_session('c75-b', agg, {}) == 'c75-b' and hu.find_session('c75-a', agg, {}) == 'c75-a' and
+       hu.find_session('bee', agg, {'c75-b': {'display_name': 'bee'}}) == 'c75-b' and
+       hu.find_session('c75-', {'c75-x1': 1}, {}) == 'c75-x1' and
+       _raises(lambda: hu.find_session('c75-', agg, {}), hu.UsageError) and
+       _raises(lambda: hu.find_session('zzz', agg, {}), hu.UsageError))
+    lines = hu.table('SESSION', sorted(agg.values(), key=lambda x: -hu.opus_cost(x, prices)), t, prices).splitlines()
+    ok('table: header, sessions by cost, TOTAL last', lines[0].split()[:2] == ['SESSION', 'CALLS'] and
+       lines[2].startswith('c75-a') and lines[-1].startswith('TOTAL') and lines[-1].endswith('$0.05'))
+    foot = hu.footer(prices, ['output'])
+    ok('footer: prices, source and date, reasoning finding with its place, estimate note',
+       '$20' in foot and hu.PRICE_SOURCE in foot and 'checked 2026-11-23' in foot and 'overridden: output' in foot
+       and 'not billed again' in foot and 'usage_pricing.py' in foot and 'Estimate only' in foot)
+    ok('today line from metrics_today; nothing when not configured or unreadable',
+       '3 requests, 5 messages, 1234 tokens' in hu.today_line({'day': '2026-11-23', 'requests': 3, 'messages': 5,
+                                                                'tokens': 1234, 'latency_p95_ms': None}) and
+       hu.today_line(None) is None and hu.today_metrics({'hermes_api_file': os.path.join(TMP, 'none.json')}) is None
+       and hu.today_metrics({'hermes_api_file': None}) is None)
+
+    cmd, _ = hu.query_command({'ssh_target': 'c75@sandbox.example', 'ssh_options': '-p 2222',
+                               'remote_python': 'python3', 'hermes_state_db': '~/.hermes/state.db'}, buckets=True)
+    ok('over SSH: ssh BatchMode OPTIONS TARGET python3 -I - DB buckets (script on stdin, path quoted)',
+       cmd == ['ssh', '-o', 'BatchMode=yes', '-p', '2222', 'c75@sandbox.example', 'python3', '-I', '-',
+               "'~/.hermes/state.db'", 'buckets'])
+    ok('the query opens the database read-only and writes nothing', 'mode=ro' in hu.REMOTE_QUERY and
+       'query_only' in hu.REMOTE_QUERY and
+       not re.search(r'\b(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|REPLACE|VACUUM)\b', hu.REMOTE_QUERY.upper()))
+
+    d1, d2 = datetime(2026, 11, 20, 23, 0).timestamp(), datetime(2026, 11, 21, 12, 0).timestamp()
+    row = dict(u, session_id='s', first_seen=d1, last_seen=d2, output_tokens=1001)
+    same = dict(u, session_id='s', first_seen=d2, last_seen=d2 + 60, output_tokens=7)
+    b = [('s', int((d1 + 60) // hu.BUCKET), 1), ('s', int((d2 - 600) // hu.BUCKET), 3), ('x', 1, 99)]
+    days = hu.split_by_day([row, same], b, 's')
+    ok('per-day split: a row spanning days goes by assistant messages per day (1:3), adding up exactly',
+       [d.isoformat() for d, _, _ in days] == ['2026-11-20', '2026-11-21'] and
+       days[0][1]['output_tokens'] == 250 and days[1][1]['output_tokens'] == 751 + 7 and
+       sum(x['input_tokens'] for _, x, _ in days) == 2 * u['input_tokens'] and days[0][2] and days[1][2])
+    days = hu.split_by_day([same], b, 's')
+    ok('per-day split: a same-day row is exact (not approximate)', len(days) == 1 and not days[0][2] and
+       days[0][1]['output_tokens'] == 7)
+
+    db = os.path.join(TMP, 'state.db')
+    make_state_db(db)
+    with open(db, 'rb') as f:
+        before = (os.stat(db).st_mtime_ns, f.read())
+    env = dict(os.environ, HERMES_USAGE_LOCAL_DB=db, HERMES_USAGE_API_FILE=os.path.join(TMP, 'no-api.json'))
+
+    def U(*args, prog=None):
+        return subprocess.run((prog or [sys.executable, '-I', USAGE]) + list(args), capture_output=True, text=True,
+                              env=env, timeout=60)
+    p = U('--exact')
+    rows = [x for x in p.stdout.splitlines() if x.startswith(('job-', 'TOTAL'))]
+    ok('command: table sorted by cost, TOTAL, footer (local database, no today line)', p.returncode == 0 and
+       [x.split()[0] for x in rows] == ['job-big', 'job-small', 'TOTAL'] and
+       rows[0].split()[1:3] == ['5', '1,001,000'] and rows[0].endswith('$10.5040') and
+       'Estimate only' in p.stdout and 'Hermes today' not in p.stdout)
+    js = json.loads(U('--json').stdout)
+    ok('--json: sessions, total, prices with source, notes',
+       [s['name'] for s in js['sessions']] == ['job-big', 'job-small'] and js['total']['calls'] == 7 and
+       js['total']['opus_cost_usd'] == 10.528 and js['prices']['source'] == hu.PRICE_SOURCE and
+       js['notes']['reasoning_in_output'] is True and js['today'] is None)
+    p = U('--session', 'small')
+    ok('--session by display name: header and per-day table', p.returncode == 0 and
+       p.stdout.startswith('Session job-small') and '2026-11-21' in p.stdout)
+    js = json.loads(U('--session', 'job-big', '--json').stdout)
+    ok('--session --json: days add up to the session, the spanning row split 1:3',
+       [d['name'] for d in js['days']] == ['2026-11-20', '2026-11-21'] and
+       sum(d['output'] for d in js['days']) == js['session']['output'] == 200000 and
+       js['days'][0]['output'] == 50000 and all(d['approximate'] for d in js['days']))
+    p = U('--days', '1')
+    ok('--days 1: older sessions left out', p.returncode == 0 and 'job-' not in p.stdout and ': 0 sessions' in p.stdout)
+    p = U('--price-output', '30', '--json')
+    ok('--price-output overrides and is reported', json.loads(p.stdout)['prices']['overridden'] == ['output'])
+    with open(db, 'rb') as f:
+        ok('the database was not changed', (os.stat(db).st_mtime_ns, f.read()) == before)
+    link = os.path.join(TMP, 'bin', 'hermes-usage')
+    os.makedirs(os.path.dirname(link), exist_ok=True)
+    os.symlink(USAGE_WRAPPER, link)
+    p = U('--exact', prog=[link])
+    ok('the wrapper works through a symlink', p.returncode == 0 and 'job-big' in p.stdout)
+    p = subprocess.run([sys.executable, '-I', USAGE], capture_output=True, text=True,
+                       env={k: v for k, v in env.items() if k != 'HERMES_USAGE_LOCAL_DB'}, timeout=60)
+    ok('no sandbox configured: clear error, exit 2', p.returncode == 2 and 'AGENT_MAILBOX_SSH_TARGET' in p.stderr)
+
+
 if __name__ == '__main__':
     try:
         mailbox_checks()
         client_checks()
         channel_checks()
+        usage_checks()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print('%d failed' % len(FAILED) if FAILED else 'all passed')

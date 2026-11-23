@@ -29,6 +29,8 @@ sandbox/c75-mail           the sandbox command wrapper (~/.local/bin/c75-mail)
 mac/agent_mailbox.py       Mac-side client: module and command line, over SSH
 mac/mailbox_channel.py     channel server: MCP over stdio, pushes a session's mail into it
 mac/claude-with-mailbox    starts or resumes Claude Code with the channel opted in
+mac/hermes_usage.py        hermes-usage: Hermes's token use per session, with a what-if Opus cost
+mac/hermes-usage           its command wrapper (works through a symlink, e.g. in ~/.local/bin)
 tests/run_tests.py         self-contained tests (no network, no SSH, no Claude Code)
 config.example.json        example Mac-side configuration
 ```
@@ -188,6 +190,52 @@ The server answers Claude Code's `server/discover` probe (protocol revision 2026
 cannot carry channel messages) with "method not found". Claude Code then falls back to the
 earlier `initialize` handshake, which is what registers the server as a channel.
 
+## hermes-usage: Hermes's token use, with a what-if Opus cost
+
+`mac/hermes-usage` shows how many tokens the sandbox Hermes used per session, and what the same
+token counts would have cost on the Claude Opus API. Hermes runs a free local model, so the Opus
+column is only a comparison.
+
+```sh
+mac/hermes-usage                    # every session, sorted by Opus cost, with a TOTAL row
+mac/hermes-usage --today            # sessions active since local midnight (or --days N)
+mac/hermes-usage --session NAME     # one session, split by local day
+mac/hermes-usage --exact --json     # exact numbers; machine-readable output
+```
+
+* **Source:** the `session_model_usage` table of Hermes's `~/.hermes/state.db`, read over SSH
+  with the same settings as the mailbox client (`AGENT_MAILBOX_SSH_TARGET` or `ssh_target`). The
+  database is opened read-only (SQLite `mode=ro`, `PRAGMA query_only`). Nothing in the sandbox is
+  written, configured or restarted.
+* **Columns:** API calls, fresh input, cache read, cache write, output, reasoning, Opus cost. A
+  session's numbers include its side calls (approval, background review, title generation).
+  `--days` and `--today` pick sessions by their last activity and show whole-session totals.
+* **Per day (`--session`):** a usage row that starts and ends on the same day is exact. A row
+  that spans days is split by the session's assistant messages per day, marked `~`.
+* **Today line:** today's running totals from Hermes's API server (`GET /health/detailed`,
+  `metrics_today`). It needs a JSON file with the server's `url` and bearer `api_key`. The key is
+  sent only to that URL and never printed. The line is left out when the file or the server is not
+  there, or with `--no-today-line`.
+* **Opus prices:** Claude Opus 5.5 (`claude-opus-5-5`) list prices per million tokens: input $4,
+  output $20, cache read $0.20, 5-minute cache write $5. Source: Anthropic's
+  [pricing page](https://platform.claude.com/docs/en/about-claude/pricing), checked 2026-11-23.
+  Override them with `--price-input`, `--price-output`, `--price-cache-read`,
+  `--price-cache-write`, or `HERMES_USAGE_PRICE_INPUT`, `_OUTPUT`, `_CACHE_READ` and
+  `_CACHE_WRITE` (the flags win).
+* **Token mapping:** fresh input at the input price, cache reads and cache writes at theirs,
+  output at the output price. Reasoning tokens are already inside Hermes's `output_tokens`
+  (hermes-agent `agent/usage_pricing.py`, `normalize_usage`), so they are not billed again.
+* **Estimate only:** Opus uses a different tokenizer and would make different calls, so the real
+  cost of the same work would differ. The local server reports no cache writes. On Opus, the first
+  sending of each cached prefix would be a cache write at $5 rather than input at $4.
+
+| Variable | Config key | Default |
+| --- | --- | --- |
+| `AGENT_MAILBOX_SSH_TARGET`, `_SSH_OPTIONS`, `_REMOTE_PYTHON` | as above | as above |
+| `HERMES_USAGE_STATE_DB` | `hermes_state_db` | `~/.hermes/state.db` (in the sandbox) |
+| `HERMES_USAGE_API_FILE` | `hermes_api_file` | `~/.config/c75/sandbox.json` (on the Mac) |
+| `HERMES_USAGE_LOCAL_DB` | `local_db` | none: reads a database on this machine instead of over SSH |
+
 ## Tests
 
 ```sh
@@ -198,7 +246,9 @@ The tests use throwaway folders and run the mailbox tool locally. They cover the
 17-check harness, `watch --json`, the Mac client (including the deliverer contract and
 `watch --max-minutes`), and the channel server over real stdio. The channel tests check the
 handshake, tools, pushes, cc copies, tag escaping, cutting long messages, the push opt-in, and a
-clean exit.
+clean exit. The hermes-usage tests use a throwaway SQLite database. They check number formatting,
+the cost math with fixed prices, the reasoning-token rule, price overrides, parsing a canned query
+result, the per-day split, the command's text and JSON output, and that the database is unchanged.
 
 ## Security notes
 
