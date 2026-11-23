@@ -1,0 +1,3 @@
+#!/bin/sh
+# SPDX-License-Identifier: LicenseRef-Pending
+exec python3 -I "$HOME/tools/mailbox/c75mail.py" "$@"

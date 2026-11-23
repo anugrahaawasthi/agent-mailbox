@@ -1,0 +1,7 @@
+{
+  "ssh_target": "c75@sandbox.example",
+  "ssh_options": "",
+  "remote_tool": "~/tools/mailbox/c75mail.py",
+  "remote_python": "python3",
+  "deliver_with": "/path/to/hermes.py"
+}

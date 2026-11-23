@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+
+# Never commit: local configuration, keys, run records and logs
+config.json
+*.local.json
+.mcp.json
+.env
+logs/
+logs/hermes/
+**/.config/c75/
+sandbox.json
+hermes-run.lock
+hermes-active.json
+
+# Never commit: mailbox data (the sandbox's ~/mailbox/* and test copies)
+mailbox/
+to-overseer/
+to-hermes/
+to-spec-author/
+.active-run
+.*-watch
+*.tmp
+
+# Editors and OS
+.DS_Store
+*.swp

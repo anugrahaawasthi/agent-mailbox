@@ -1,0 +1,10 @@
+#!/bin/sh
+# Start (or resume) Claude Code with the agent-mailbox channel opted in for this session, so the
+# session's mailbox messages are pushed into it. Takes any claude arguments, e.g.
+#   claude-with-mailbox --resume <session id or name>
+# The MCP entry (named agent-mailbox unless AGENT_MAILBOX_SERVER says otherwise) must already be in
+# the session's MCP configuration; see the README. Claude Code shows its development-channel
+# warning at every start: choose "I am using this for local development".
+AGENT_MAILBOX_PUSH=1
+export AGENT_MAILBOX_PUSH
+exec claude --dangerously-load-development-channels "server:${AGENT_MAILBOX_SERVER:-agent-mailbox}" "$@"
