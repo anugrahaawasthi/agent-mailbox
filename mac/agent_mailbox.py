@@ -234,8 +234,11 @@ def watch_for_monitor(box, max_minutes=None):
             p.wait()
             for t in threads:
                 t.join(2)
-            again = ' '.join(shlex.quote(a) for a in [sys.executable, '-I', os.path.abspath(__file__), '--as',
-                                                      box.name, 'watch', '--max-minutes', '%g' % max_minutes])
+            settings = ['%s=%s' % (k, shlex.quote(v)) for k, v in sorted(os.environ.items())
+                        if k in ENV.values() or k == 'AGENT_MAILBOX_CONFIG']  # host and paths, no secrets
+            again = ' '.join(settings + [shlex.quote(a) for a in [sys.executable, '-I', os.path.abspath(__file__),
+                                                                  '--as', box.name, 'watch', '--max-minutes',
+                                                                  '%g' % max_minutes]])
             print('WATCH ENDED after %g minutes (before the Monitor time limit). Nothing is lost: messages '
                   'that arrive meanwhile wait in the mailbox. Re-arm the Monitor with: %s' % (max_minutes, again),
                   flush=True)

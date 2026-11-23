@@ -182,7 +182,8 @@ def client_checks():
     ok('watch --max-minutes relays messages, then ends itself with a WATCH ENDED line',
        'for the monitor' in p.stdout and p.stdout.rstrip().splitlines()[-1].startswith('WATCH ENDED after 0.05 minutes')
        and p.returncode == 0 and time.time() - t0 < 15)
-    ok('... with the exact re-arm command', '--as spec-author watch --max-minutes 0.05' in p.stdout)
+    ok('... with the exact re-arm command, settings included', '--as spec-author watch --max-minutes 0.05' in
+       p.stdout and 'AGENT_MAILBOX_LOCAL_TOOL=%s ' % TOOL in p.stdout)
 
 
 # --- 3. the channel server ----------------------------------------------------------------------
