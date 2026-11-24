@@ -1,0 +1,39 @@
+{
+  "version": 2,
+  "comment": "Today's setup as a configuration: the sandbox mailbox (root c75) with its three inboxes and the clean-room cc rule, reached over SSH by both Claude sessions. It behaves exactly like running without a configuration.",
+  "roots": {
+    "c75": {
+      "comment": "The sandbox's ~/mailbox. tool_version 1 = the deployed c75mail.py, which stores messages from the Mac side only for hermes.",
+      "path": "/home/c75/mailbox",
+      "owner": "c75",
+      "mode": "0700",
+      "inboxes": ["hermes", "overseer", "spec-author"],
+      "local_agent": "hermes",
+      "routes": [
+        {"from": "hermes", "to": ["overseer", "spec-author"]},
+        {"from": ["overseer", "spec-author"], "to": "hermes"}
+      ],
+      "cc": [
+        {"between": ["hermes", "spec-author"], "copy_to": "overseer"}
+      ],
+      "tool_version": 1
+    }
+  },
+  "agents": {
+    "hermes": {
+      "deliverer": "~/repositories/c75-overseer/tools/hermes.py"
+    },
+    "overseer": {
+      "transports": {
+        "c75": {"type": "ssh", "target": "c75@sandbox.example"}
+      },
+      "instructions": "cc=\"true\" marks your copy of a message between Hermes and spec-author: it is your clean-room record, normally needing no reply."
+    },
+    "spec-author": {
+      "transports": {
+        "c75": {"type": "ssh", "target": "c75@sandbox.example"}
+      },
+      "instructions": "Everything between you and Hermes is copied to the overseer (its clean-room record): send facts and requirements only, never code or how another project did something."
+    }
+  }
+}

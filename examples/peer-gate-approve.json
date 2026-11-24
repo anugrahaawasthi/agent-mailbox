@@ -1,0 +1,17 @@
+{
+  "comment": "The same gate with the optional approve verb turned on.",
+  "peer": "spec-author",
+  "root": "/home/overseer/mailbox-private",
+  "mode": "0700",
+  "verbs": ["deliver", "fetch", "watch", "mark-read", "approve"],
+  "deliver": {"to": "overseer", "max_bytes": 262144},
+  "approve": {
+    "file": "/home/overseer/.config/agent-mailbox/approvals.json",
+    "allow": ["/home/overseer/work"],
+    "deny": ["**/.ssh/**", "**/.gnupg/**", "**/.config/**", "**/.env", "**/.env.*", "**/*.pem", "**/*.key",
+             "**/id_*", "**/.netrc", "**/.git/config"],
+    "tools": ["Read", "Grep", "Glob"],
+    "max_hours": 4
+  },
+  "audit": {"syslog_socket": "/dev/log"}
+}

@@ -1,0 +1,53 @@
+{
+  "version": 2,
+  "comment": "Two roots on the sandbox host 192.0.2.10: user c75's shared mailbox (root c75, with the clean-room cc rule) and a private channel between the two Claude sessions in user overseer's home (root private, no cc rules), which Hermes (user c75) cannot read. Each machine keeps its own copy of this file and uses only its own agent's transports; on the overseer's host the hermes deliverer is ~/c75-overseer/tools/hermes.py.",
+  "roots": {
+    "c75": {
+      "path": "/home/c75/mailbox",
+      "owner": "c75",
+      "mode": "0700",
+      "inboxes": ["hermes", "overseer", "spec-author"],
+      "local_agent": "hermes",
+      "routes": [
+        {"from": "hermes", "to": ["overseer", "spec-author"]},
+        {"from": ["overseer", "spec-author"], "to": "hermes"}
+      ],
+      "cc": [
+        {"between": ["hermes", "spec-author"], "copy_to": "overseer"}
+      ],
+      "tool_version": 1
+    },
+    "private": {
+      "comment": "Nothing in this root is copied anywhere.",
+      "path": "/home/overseer/mailbox-private",
+      "owner": "overseer",
+      "mode": "0700",
+      "inboxes": ["overseer", "spec-author"],
+      "routes": [
+        {"from": "overseer", "to": "spec-author"},
+        {"from": "spec-author", "to": "overseer"}
+      ],
+      "cc": []
+    }
+  },
+  "agents": {
+    "hermes": {
+      "deliverer": "~/repositories/c75-overseer/tools/hermes.py"
+    },
+    "overseer": {
+      "transports": {
+        "c75": {"type": "ssh", "target": "c75@192.0.2.10"},
+        "private": {"type": "local"}
+      },
+      "instructions": "cc=\"true\" marks your copy of a message between Hermes and spec-author: it is your clean-room record, normally needing no reply."
+    },
+    "spec-author": {
+      "transports": {
+        "c75": {"type": "ssh", "target": "c75@192.0.2.10"},
+        "private": {"type": "gate", "target": "overseer@192.0.2.10",
+                    "options": ["-i", "~/.ssh/agent-mailbox-peer", "-o", "IdentitiesOnly=yes"]}
+      },
+      "instructions": "Everything between you and Hermes is copied to the overseer (its clean-room record): send facts and requirements only, never code or how another project did something."
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "comment": "peer-gate configuration for spec-author on the overseer's host. Install as /etc/peer-gate/spec-author.json, owned by root, mode 0644.",
+  "peer": "spec-author",
+  "root": "/home/overseer/mailbox-private",
+  "mode": "0700",
+  "inbox": "spec-author",
+  "verbs": ["deliver", "fetch", "watch", "mark-read"],
+  "deliver": {"to": "overseer", "max_bytes": 262144},
+  "cc": [],
+  "audit": {"syslog_socket": "/dev/log"}
+}

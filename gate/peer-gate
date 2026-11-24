@@ -1,0 +1,887 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: LicenseRef-Pending
+"""peer-gate: a restricted mailbox endpoint for one peer, run as an SSH forced command.
+
+  ~/.ssh/authorized_keys of the user that owns the mailbox root:
+  command="/usr/local/libexec/peer-gate --config /etc/peer-gate/PEER.json",restrict ssh-ed25519 AAAA... PEER
+
+The peer's requested command arrives in SSH_ORIGINAL_COMMAND. Only these are served:
+  deliver [--reply-to ID] [--session S]   a message (UTF-8 text on stdin, size-capped) into the
+                                          configured inbox; from is always the configured peer
+  fetch [--all] [ID]                      messages in the peer's own inbox as JSON lines (unread
+                                          only without --all; one message with ID)
+  watch                                   stream new messages in the peer's inbox as JSON lines,
+                                          with {"beat": T} every 5 s (marks them delivered)
+  mark-read ID                            a message in the peer's inbox has been read
+  approve                                 only if configured: append a validated approval (a JSON
+                                          object on stdin) to the configured approvals file
+Anything else is refused. Every call is written to the system log (facility auth, ident
+peer-gate, as `logger -t peer-gate -p auth.info` would) with its time, verb, bytes in and out
+and result; for approve also the match, tools and expiry. An optional log file can be added, but
+the running user can edit it. Without the system log, approve is refused (approvals are never
+written unlogged) and the other verbs run with a warning.
+
+The gate refuses to start unless this file and its configuration are owned by root and not
+writable by group or others, and the same holds for every directory above them.
+Exit codes: 0 done, 1 not possible here (root not set up, file problem), 2 refused, 3 no such message.
+Standard library only; Python 3.9 or later.
+"""
+import calendar, fcntl, json, os, re, secrets, shlex, signal, socket, stat, sys, time
+
+ID_RE = re.compile(r'^\d{8}T\d{6}-[0-9a-f]{6}$')
+NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$')
+SESSION_RE = re.compile(r'^[A-Za-z0-9_.-]{1,80}$')
+TOOL_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,39}$')
+EXPIRES_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+BAD_GLOB = re.compile(r'[\x00-\x1f\x7f\\\[\]{}]')
+CONTROL = re.compile(r'[\x00-\x1f\x7f]')
+VERBS = ('deliver', 'fetch', 'watch', 'mark-read', 'approve')
+DEFAULT_VERBS = ['deliver', 'fetch', 'watch', 'mark-read']
+SYSLOG_SOCKETS = ['/dev/log', '/var/run/syslog']
+LOG_AUTH, LOG_INFO = 4, 6
+MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+MAX_COMMAND = 1024
+SHOW = 6000
+BEAT_S = 5
+
+
+class Refused(Exception):
+    result = 'refused'
+
+    def __init__(self, reason, code=2):
+        super().__init__(reason)
+        self.reason, self.code = reason, code
+
+
+class NotFound(Refused):
+    result = 'not-found'
+
+    def __init__(self, reason):
+        super().__init__(reason, 3)
+
+
+class ConfigError(Exception):
+    pass
+
+
+class Stop(Exception):
+    """SIGTERM or SIGHUP while watching (the SSH connection went away)."""
+
+
+def iso(t):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+
+
+# --- self-check: only root may be able to change the gate or its configuration --------------------
+
+def integrity_problems(paths, stat_fn=os.stat):
+    """Why `paths` (the gate and its configuration) are not safe to run from: each must be a regular
+    file owned by root without group/other write, and so must every directory above it."""
+    problems, seen = [], set()
+    for p in paths:
+        real = os.path.realpath(p)
+        chain, d = [(real, 'file')], os.path.dirname(real)
+        while True:
+            chain.append((d, 'directory'))
+            up = os.path.dirname(d)
+            if up == d:
+                break
+            d = up
+        for q, kind in chain:
+            if q in seen:
+                continue
+            seen.add(q)
+            try:
+                st = stat_fn(q)
+            except OSError as e:
+                problems.append('%s %s: %s' % (kind, q, e.strerror or e))
+                continue
+            if kind == 'file' and not stat.S_ISREG(st.st_mode):
+                problems.append('%s is not a regular file' % q)
+            if kind == 'directory' and not stat.S_ISDIR(st.st_mode):
+                problems.append('%s is not a directory' % q)
+            if st.st_uid != 0:
+                problems.append('%s %s is owned by uid %d, not root' % (kind, q, st.st_uid))
+            if st.st_mode & 0o022:
+                problems.append('%s %s is writable by group or others (mode %04o)' % (kind, q, stat.S_IMODE(st.st_mode)))
+    return problems
+
+
+# --- configuration --------------------------------------------------------------------------------
+
+def _keys(v, what, required=(), optional=()):
+    if not isinstance(v, dict):
+        raise ConfigError('%s must be a JSON object' % what)
+    extra = sorted(set(v) - set(required) - set(optional) - {'comment'})
+    if extra:
+        raise ConfigError('%s: unknown key %s' % (what, ', '.join(map(repr, extra))))
+    missing = [k for k in required if k not in v]
+    if missing:
+        raise ConfigError('%s: missing %s' % (what, ', '.join(missing)))
+
+
+def _abs(v, what):
+    if not isinstance(v, str) or not v.startswith('/') or '\0' in v or v != os.path.normpath(v) or v == '/':
+        raise ConfigError('%s must be a clean absolute path' % what)
+    return v
+
+
+def _int(v, what, lo, hi):
+    if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+        raise ConfigError('%s must be a whole number from %d to %d' % (what, lo, hi))
+    return v
+
+
+def _octal(v, what, lo=0, hi=0o777):
+    if not isinstance(v, str) or not re.match(r'^0?[0-7]{3}$', v) or not lo <= int(v, 8) <= hi:
+        raise ConfigError('%s must be an octal string such as "0700"' % what)
+    return int(v, 8)
+
+
+def _pattern(v, what):
+    if not isinstance(v, str) or not v.startswith(('/', '**')) or len(v) > 512 or BAD_GLOB.search(v):
+        raise ConfigError('%s: %r must start with / or ** and hold no control characters, \\, [ ] { }' % (what, v))
+    return v
+
+
+def load_config(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            c = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ConfigError('cannot read %s: %s' % (path, e))
+    _keys(c, 'the configuration', ('peer', 'root'),
+          ('mode', 'inbox', 'deliver', 'verbs', 'cc', 'watch_max_seconds', 'approve', 'audit', 'umask'))
+    out = {}
+    for k in ('peer',):
+        if not isinstance(c[k], str) or not NAME_RE.match(c[k]):
+            raise ConfigError('peer must be an agent name')
+    out['peer'] = c['peer']
+    out['root'] = _abs(c['root'], 'root')
+    out['mode'] = _octal(c.get('mode', '0700'), 'mode', 0o700)
+    out['inbox'] = c.get('inbox', c['peer'])
+    if not isinstance(out['inbox'], str) or not NAME_RE.match(out['inbox']):
+        raise ConfigError('inbox must be an agent name')
+    verbs = c.get('verbs', DEFAULT_VERBS)
+    if not isinstance(verbs, list) or not verbs or any(v not in VERBS for v in verbs) or len(set(verbs)) != len(verbs):
+        raise ConfigError('verbs must be a list taken from: ' + ', '.join(VERBS))
+    out['verbs'] = set(verbs)
+    out['deliver'] = None
+    if 'deliver' in verbs:
+        d = c.get('deliver')
+        _keys(d, 'deliver', ('to',), ('max_bytes',))
+        if not isinstance(d['to'], str) or not NAME_RE.match(d['to']) or d['to'] == out['peer']:
+            raise ConfigError('deliver.to must be the name of the agent whose inbox takes the messages')
+        out['deliver'] = {'to': d['to'], 'max_bytes': _int(d.get('max_bytes', 262144), 'deliver.max_bytes', 1, 1 << 20)}
+    elif 'deliver' in c:
+        raise ConfigError('deliver is configured but not listed in verbs')
+    rules = []
+    if not isinstance(c.get('cc', []), list):
+        raise ConfigError('cc must be a list')
+    for i, r in enumerate(c.get('cc', [])):
+        w = 'cc rule %d' % (i + 1)
+        if isinstance(r, dict) and 'between' in r:
+            _keys(r, w, ('between', 'copy_to'))
+            b = r['between']
+            if not isinstance(b, list) or len(b) != 2 or b[0] == b[1] or not all(isinstance(x, str) and NAME_RE.match(x) for x in b):
+                raise ConfigError('%s: between takes two different agent names' % w)
+            pairs = [([b[0]], [b[1]]), ([b[1]], [b[0]])]
+        else:
+            _keys(r, w, ('from', 'to', 'copy_to'))
+            sides = []
+            for k in ('from', 'to'):
+                v = [r[k]] if isinstance(r[k], str) else r[k]
+                if not isinstance(v, list) or not v or not all(isinstance(x, str) and (x == '*' or NAME_RE.match(x)) for x in v):
+                    raise ConfigError('%s: %s must be agent names or "*"' % (w, k))
+                sides.append(v)
+            pairs = [tuple(sides)]
+        if not isinstance(r['copy_to'], str) or not NAME_RE.match(r['copy_to']):
+            raise ConfigError('%s: copy_to must be an agent name' % w)
+        rules.append((pairs, r['copy_to']))
+    out['cc'] = rules
+    out['watch_max_seconds'] = _int(c.get('watch_max_seconds', 0), 'watch_max_seconds', 0, 7 * 86400)
+    a = c.get('approve')
+    if 'approve' in verbs:
+        _keys(a, 'approve', ('file', 'allow', 'tools'),
+              ('deny', 'max_hours', 'max_bytes', 'min_depth', 'recursive', 'max_reason'))
+        if not isinstance(a['allow'], list) or not a['allow']:
+            raise ConfigError('approve.allow must be a non-empty list of folders')
+        if not isinstance(a.get('deny', []), list):
+            raise ConfigError('approve.deny must be a list of patterns')
+        tools = a['tools']
+        if not isinstance(tools, list) or not tools or not all(isinstance(t, str) and TOOL_RE.match(t) for t in tools):
+            raise ConfigError('approve.tools must be a non-empty list of tool names such as Read')
+        hours = a.get('max_hours', 4)
+        if not isinstance(hours, (int, float)) or isinstance(hours, bool) or not 0 < hours <= 24:
+            raise ConfigError('approve.max_hours must be more than 0 and at most 24')
+        if not isinstance(a.get('recursive', False), bool):
+            raise ConfigError('approve.recursive must be true or false')
+        out['approve'] = {
+            'file': _abs(a['file'], 'approve.file'),
+            'allow': [_abs(x, 'approve.allow entry') for x in a['allow']],
+            'deny': [_pattern(x, 'approve.deny') for x in a.get('deny', [])],
+            'tools': list(tools), 'max_hours': hours,
+            'max_bytes': _int(a.get('max_bytes', 4096), 'approve.max_bytes', 64, 65536),
+            'min_depth': _int(a.get('min_depth', 1), 'approve.min_depth', 1, 32),
+            'recursive': a.get('recursive', False),
+            'max_reason': _int(a.get('max_reason', 500), 'approve.max_reason', 1, 4000)}
+    elif a is not None:
+        raise ConfigError('approve is configured but not listed in verbs')
+    else:
+        out['approve'] = None
+    au = c.get('audit', {})
+    _keys(au, 'audit', (), ('syslog_socket', 'file'))
+    socks = au.get('syslog_socket', SYSLOG_SOCKETS)
+    socks = [socks] if isinstance(socks, str) else socks
+    if not isinstance(socks, list) or not socks:
+        raise ConfigError('audit.syslog_socket must be a path or a list of paths')
+    out['syslog_sockets'] = [_abs(s, 'audit.syslog_socket') for s in socks]
+    out['log_file'] = _abs(au['file'], 'audit.file') if au.get('file') else None
+    out['umask'] = _octal(c.get('umask', '077'), 'umask')
+    return out
+
+
+# --- audit log ------------------------------------------------------------------------------------
+
+class SyslogSocket:
+    """Writes to the system log through its local socket, the way syslog(3) and logger(1) do
+    (facility auth, severity info, ident peer-gate), and says whether that worked."""
+
+    def __init__(self, paths=None):
+        self.paths = list(paths or SYSLOG_SOCKETS)
+
+    def send(self, msg):
+        t = time.localtime()
+        head = '<%d>%s %2d %s peer-gate[%d]: ' % (LOG_AUTH * 8 + LOG_INFO, MONTHS[t.tm_mon - 1], t.tm_mday,
+                                                   time.strftime('%H:%M:%S', t), os.getpid())
+        data = (head + msg).encode('utf-8', 'replace')
+        for p in self.paths:
+            for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+                try:
+                    s = socket.socket(socket.AF_UNIX, kind)
+                except OSError:
+                    continue
+                try:
+                    s.settimeout(2)
+                    s.connect(p)
+                    s.sendall(data if kind == socket.SOCK_DGRAM else data + b'\n')
+                    return True
+                except OSError:
+                    pass
+                finally:
+                    s.close()
+        return False
+
+
+def _fmt(v):
+    if isinstance(v, (list, tuple)):
+        v = ','.join(str(x) for x in v)
+    s = CONTROL.sub('?', str(v))[:300]
+    return json.dumps(s) if not s or re.search(r'[\s"=\\]', s) else s
+
+
+class Audit:
+    def __init__(self, peer, syslog, log_file=None, now=time.time):
+        self.peer, self.syslog, self.log_file, self.now = peer, syslog, log_file, now
+
+    def record(self, verb, result, nin=0, nout=0, extra=(), require_syslog=False):
+        """One line per call. Returns whether the system log took it. With require_syslog, nothing
+        is written anywhere when it did not."""
+        fields = [('time', iso(self.now())), ('peer', self.peer), ('verb', verb or '-'), ('in', nin), ('out', nout),
+                  ('result', result)] + list(extra)
+        line = ' '.join('%s=%s' % (k, _fmt(v)) for k, v in fields)
+        ok = self.syslog.send(line)
+        if require_syslog and not ok:
+            return False
+        if self.log_file:   # optional, and editable by the running user: not the audit record
+            try:
+                fd = os.open(self.log_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                try:
+                    os.write(fd, (line + '\n').encode('utf-8', 'replace'))
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+        return ok
+
+
+# --- patterns for approve -------------------------------------------------------------------------
+# A pattern is an absolute path in which * matches any characters but /, ? one character but /,
+# and ** (a whole component) any characters including /.
+
+ANY, STAR, DSTAR = object(), object(), object()
+
+
+def _tokens(p):
+    out, i = [], 0
+    while i < len(p):
+        if p.startswith('**', i):
+            out.append(DSTAR)
+            i += 2
+            while i < len(p) and p[i] == '*':
+                i += 1
+        elif p[i] == '*':
+            out.append(STAR)
+            i += 1
+        elif p[i] == '?':
+            out.append(ANY)
+            i += 1
+        else:
+            out.append(p[i])
+            i += 1
+    return out
+
+
+def _star(t):
+    return t is STAR or t is DSTAR
+
+
+def _both(a, b):
+    """Can a and b both match one and the same character?"""
+    if isinstance(a, str) and isinstance(b, str):
+        return a == b
+    if isinstance(a, str):
+        return b is DSTAR or a != '/'
+    if isinstance(b, str):
+        return a is DSTAR or b != '/'
+    return True   # two wildcards: any character but / fits both
+
+
+def intersects(p, q):
+    """True if some path matches both patterns (a search over pairs of positions)."""
+    A, B = _tokens(p), _tokens(q)
+    seen, todo = set(), [(0, 0)]
+    while todo:
+        i, j = todo.pop()
+        if (i, j) in seen:
+            continue
+        seen.add((i, j))
+        if i == len(A) and j == len(B):
+            return True
+        if i < len(A) and _star(A[i]):
+            todo.append((i + 1, j))
+        if j < len(B) and _star(B[j]):
+            todo.append((i, j + 1))
+        if i < len(A) and j < len(B) and _both(A[i], B[j]):
+            n = (i if _star(A[i]) else i + 1, j if _star(B[j]) else j + 1)
+            if n != (i, j):
+                todo.append(n)
+    return False
+
+
+def variants(p):
+    """p, plus the forms where a /**/ stands for no folder and a trailing /** for the folder itself."""
+    out, todo = set(), [p]
+    while todo:
+        v = todo.pop()
+        if v in out:
+            continue
+        out.add(v)
+        i = v.find('/**/')
+        while i >= 0:
+            todo.append(v[:i] + v[i + 3:])
+            i = v.find('/**/', i + 1)
+        if v.endswith('/**'):
+            todo.append(v[:-3] or '/')
+    return out
+
+
+def deny_hit(match, deny, below=False):
+    """The first deny pattern some path named by `match` (and, with below, anything under it) matches."""
+    cands = variants(match) | (variants(match + '/**') if below else set())
+    for d in deny:
+        dv = variants(d)
+        if any(intersects(m, x) for m in cands for x in dv):
+            return d
+    return None
+
+
+def check_match(match, a, realpath=os.path.realpath):
+    if not isinstance(match, str) or not match:
+        raise Refused('match must be a path or a narrow glob')
+    if len(match) > 512:
+        raise Refused('match is longer than 512 characters')
+    if BAD_GLOB.search(match):
+        raise Refused('match may not hold control characters, backslashes, brackets or braces')
+    if not match.startswith('/'):
+        raise Refused('match must be an absolute path')
+    comps = match.split('/')[1:]
+    if any(c in ('', '.', '..') for c in comps):
+        raise Refused('match must be a clean path (no //, . or .., no trailing /)')
+    wild = [i for i, c in enumerate(comps) if '*' in c or '?' in c]
+    for i in wild:
+        if '**' in comps[i]:
+            if comps[i] != '**':
+                raise Refused('** must be a whole path component')
+            if not a['recursive']:
+                raise Refused('recursive globs (**) are not allowed')
+    if comps.count('**') > 2:
+        raise Refused('at most two ** components')
+    first = wild[0] if wild else len(comps)
+    prefix = '/' + '/'.join(comps[:first])
+    root = None
+    for r in a['allow']:
+        if prefix.startswith(r + '/') and len(prefix[len(r) + 1:].split('/')) >= a['min_depth']:
+            root = r
+            break
+    if root is None:
+        raise Refused('match must lie under %s, at least %d folder level(s) below it before any wildcard'
+                      % (' or '.join(a['allow']), a['min_depth']))
+    real, real_root = realpath(prefix), realpath(root)
+    if not real.startswith(real_root + '/') or len(real[len(real_root) + 1:].split('/')) < a['min_depth']:
+        raise Refused('match leaves the allowed folder through a symbolic link')
+    resolved = real + match[len(prefix):]
+    below = not wild and os.path.isdir(real)   # a whole folder: everything in it counts
+    for cand in (match, resolved):
+        hit = deny_hit(cand, a['deny'], below)
+        if hit:
+            raise Refused('match touches the deny pattern %s' % hit)
+    return match
+
+
+def check_tools(tools, a):
+    if not isinstance(tools, list) or not tools or not all(isinstance(t, str) for t in tools) or \
+            len(set(tools)) != len(tools):
+        raise Refused('tools must be a non-empty list of different tool names')
+    bad = [t for t in tools if t not in a['tools']]
+    if bad:
+        raise Refused('tools not allowed here: %s (allowed: %s)' % (', '.join(bad)[:200], ', '.join(a['tools'])))
+    return tools
+
+
+def check_expires(e, a, now):
+    if not isinstance(e, str) or not EXPIRES_RE.match(e):
+        raise Refused('expires must be a UTC time such as 2026-11-23T18:00:00Z')
+    try:
+        t = calendar.timegm(time.strptime(e, '%Y-%m-%dT%H:%M:%SZ'))
+    except ValueError:
+        raise Refused('expires is not a real time')
+    if t <= now:
+        raise Refused('expires is not in the future')
+    if t > now + a['max_hours'] * 3600:
+        raise Refused('expires is more than %g hours away' % a['max_hours'])
+    return e
+
+
+def check_reason(r, a):
+    if not isinstance(r, str) or not r.strip() or len(r) > a['max_reason'] or CONTROL.search(r):
+        raise Refused('reason must be one line of text, up to %d characters' % a['max_reason'])
+    return r
+
+
+class Locked:
+    """An exclusive lock beside `path` (path.lock) for read-modify-write."""
+
+    def __init__(self, path):
+        self.path = path + '.lock'
+
+    def __enter__(self):
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+
+
+def read_array(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except ValueError:
+        raise Refused('the approvals file is not valid JSON; it needs fixing by hand first', 1)
+    if not isinstance(data, list):
+        raise Refused('the approvals file is not a JSON array; it needs fixing by hand first', 1)
+    return data
+
+
+def write_array(path, data):
+    """Replace `path` atomically: write a temporary file beside it, flush it to disk, rename."""
+    d = os.path.dirname(path)
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        mode = 0o600
+    tmp = os.path.join(d, '.%s.%d.tmp' % (os.path.basename(path), os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), mode)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=1)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+# --- the request ----------------------------------------------------------------------------------
+
+def first_word(request):
+    w = (request or '').strip().split(' ', 1)[0]
+    return CONTROL.sub('?', w)[:40] or '-'
+
+
+def parse_request(request, cfg):
+    """(verb, args) from SSH_ORIGINAL_COMMAND, or Refused."""
+    if request is None:
+        raise Refused('no command (this key only serves: %s)' % ', '.join(v for v in VERBS if v in cfg['verbs']))
+    if len(request) > MAX_COMMAND:
+        raise Refused('command longer than %d characters' % MAX_COMMAND)
+    try:
+        words = shlex.split(request)
+    except ValueError:
+        raise Refused('command cannot be parsed')
+    if not words:
+        raise Refused('empty command')
+    verb, rest = words[0], words[1:]
+    if verb not in VERBS:
+        raise Refused('unknown verb %r' % verb[:40])
+    if verb not in cfg['verbs']:
+        raise Refused('%s is not enabled for this key' % verb)
+
+    def take(flag, check, what):
+        if rest.count(flag) > 1:
+            raise Refused('%s given twice' % flag)
+        if flag not in rest:
+            return None
+        i = rest.index(flag)
+        if i + 1 >= len(rest) or not check(rest[i + 1]):
+            raise Refused('%s needs %s' % (flag, what))
+        v = rest[i + 1]
+        del rest[i:i + 2]
+        return v
+    if verb == 'deliver':
+        args = (take('--reply-to', ID_RE.match, 'a message id'), take('--session', SESSION_RE.match, 'a session name'))
+    elif verb == 'fetch':
+        if rest.count('--all') > 1:
+            raise Refused('--all given twice')
+        everything = '--all' in rest
+        if everything:
+            rest.remove('--all')
+        mid = rest.pop(0) if rest and ID_RE.match(rest[0]) else None
+        args = (everything, mid)
+    elif verb == 'mark-read':
+        if not rest or not ID_RE.match(rest[0]):
+            raise Refused('mark-read needs a message id')
+        args = (rest.pop(0),)
+    else:
+        args = ()
+    if rest:
+        raise Refused('unexpected argument %r' % rest[0][:40])
+    return verb, args
+
+
+class Gate:
+    def __init__(self, cfg, audit, stdin, stdout, err, now=time.time):
+        self.cfg, self.audit, self.stdin, self.stdout, self.err, self.now = cfg, audit, stdin, stdout, err, now
+        self.nin = self.nout = 0
+        self.verb, self.logged, self.context = None, False, []
+
+    def log(self, result, extra=(), require_syslog=False):
+        ok = self.audit.record(self.verb, result, self.nin, self.nout, list(extra), require_syslog)
+        if not ok and not require_syslog:
+            self.err('warning: the system log is unavailable, so this call is not in the audit log')
+        return ok
+
+    def out(self, data):
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        self.stdout.write(data)
+        self.stdout.flush()
+        self.nout += len(data)
+
+    def run(self, verb, args):
+        self.verb = verb
+        try:
+            extra = getattr(self, 'do_' + verb.replace('-', '_'))(*args) or []
+        except Refused as e:
+            if not self.logged:
+                self.log(e.result, self.context + [('reason', e.reason)])
+            self.err(('%s: ' % e.result if e.result != 'refused' else 'refused: ') + e.reason)
+            return e.code
+        except Exception as e:   # report and log; never a traceback to the peer
+            self.log('error', [('reason', '%s: %s' % (type(e).__name__, e))])
+            self.err('error: %s' % type(e).__name__)
+            return 1
+        if not self.logged:
+            self.log('ok', extra)
+        return 0
+
+    # --- the mailbox root ---
+
+    def root_ready(self):
+        try:
+            st = os.stat(self.cfg['root'])
+        except FileNotFoundError:
+            raise Refused('the mailbox root is not set up on this host', 1)
+        if st.st_uid != os.geteuid():
+            raise Refused('the mailbox root does not belong to the user this gate runs as', 1)
+        if stat.S_IMODE(st.st_mode) & ~self.cfg['mode']:
+            raise Refused('the mailbox root is more open than its configured mode', 1)
+
+    def box(self, agent):
+        return os.path.join(self.cfg['root'], 'to-' + agent)
+
+    def ensure_box(self, agent):
+        d = self.box(agent)
+        if not os.path.isdir(d):
+            try:
+                os.mkdir(d, self.cfg['mode'])
+                os.chmod(d, self.cfg['mode'])
+            except FileExistsError:
+                pass
+
+    def write_file(self, path, text):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0),
+                     self.cfg['mode'] & 0o666)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(text)
+
+    def save(self, agent, m):
+        self.ensure_box(agent)
+        tmp = os.path.join(self.box(agent), '.%s.tmp' % m['id'])
+        self.write_file(tmp, json.dumps(m, ensure_ascii=False))
+        os.replace(tmp, os.path.join(self.box(agent), m['id'] + '.json'))
+
+    def load(self, agent, mid):
+        try:
+            with open(os.path.join(self.box(agent), mid + '.json'), encoding='utf-8') as f:
+                m = json.load(f)
+            return m if isinstance(m, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def messages(self, agent):
+        try:
+            names = sorted(n for n in os.listdir(self.box(agent)) if n.endswith('.json') and ID_RE.match(n[:-5]))
+        except FileNotFoundError:
+            return []
+        return [m for m in (self.load(agent, n[:-5]) for n in names) if m]
+
+    def mark(self, agent, m, state):
+        order = ['new', 'delivered', 'read']
+        if order.index(state) > order.index(m.get('state', 'new') if m.get('state') in order else 'new'):
+            m['state'] = state
+            self.save(agent, m)
+
+    def copies(self, sender, to):
+        out = []
+        for pairs, c in self.cfg['cc']:
+            hit = any(('*' in s or sender in s) and ('*' in r or to in r) for s, r in pairs)
+            if hit and c not in (sender, to) and c not in out:
+                out.append(c)
+        return out
+
+    # --- verbs ---
+
+    def do_deliver(self, reply_to, session):
+        cap = self.cfg['deliver']['max_bytes']
+        data = self.stdin.read(cap + 1)
+        self.nin = len(data)
+        if len(data) > cap:
+            raise Refused('message over %d bytes' % cap)
+        try:
+            body = data.decode('utf-8')
+        except UnicodeDecodeError:
+            raise Refused('message is not UTF-8 text')
+        body = body.strip('\n')
+        if not body.strip():
+            raise Refused('empty message')
+        self.root_ready()
+        peer, to = self.cfg['peer'], self.cfg['deliver']['to']
+        m = {'id': time.strftime('%Y%m%dT%H%M%S', time.gmtime(self.now())) + '-' + secrets.token_hex(3),
+             'from': peer, 'to': to, 'time': iso(self.now()), 'summary': body.splitlines()[0][:200], 'body': body,
+             'in_reply_to': reply_to, 'state': 'new'}
+        if session:
+            m['session'] = session
+        self.save(to, m)
+        copies = self.copies(peer, to)
+        for c in copies:
+            self.save(c, dict(m, cc=True, state='new'))
+        if reply_to:   # replying implies the message was read
+            orig = self.load(self.cfg['inbox'], reply_to)
+            if orig:
+                self.mark(self.cfg['inbox'], orig, 'read')
+        self.out(m['id'] + '\n')
+        return [('id', m['id']), ('to', to)] + ([('cc', copies)] if copies else [])
+
+    def do_fetch(self, everything, mid):
+        self.root_ready()
+        inbox = self.cfg['inbox']
+        if mid:
+            m = self.load(inbox, mid)
+            if not m:
+                raise NotFound('no message %s in your inbox' % mid)
+            self.out(json.dumps(m) + '\n')
+            return [('id', mid)]
+        n = 0
+        for m in self.messages(inbox):
+            if everything or m.get('state') != 'read':
+                self.out(json.dumps(m) + '\n')
+                n += 1
+        return [('messages', n)]
+
+    def do_mark_read(self, mid):
+        self.root_ready()
+        m = self.load(self.cfg['inbox'], mid)
+        if not m:
+            raise NotFound('no message %s in your inbox' % mid)
+        self.mark(self.cfg['inbox'], m, 'read')
+        self.out('read %s\n' % mid)
+        return [('id', mid)]
+
+    def do_watch(self):
+        self.root_ready()
+        inbox, limit = self.cfg['inbox'], self.cfg['watch_max_seconds']
+        self.ensure_box(inbox)
+        self.log('started')
+
+        def stop(*_):
+            raise Stop()
+        old = {}
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            try:
+                old[sig] = signal.signal(sig, stop)
+            except ValueError:   # not the main thread
+                pass
+        t0, last, n, why = time.time(), 0, 0, 'reader gone'
+        try:
+            self.out(json.dumps({'watching': 'to-' + inbox, 'for': self.cfg['peer']}) + '\n')
+            while True:
+                t = time.time()
+                if limit and t - t0 >= limit:
+                    why = 'time limit'
+                    break
+                if t - last >= BEAT_S:
+                    self.write_file(os.path.join(self.cfg['root'], '.%s-watch' % inbox), '%d\n' % t)
+                    self.out(json.dumps({'beat': int(t)}) + '\n')
+                    last = t
+                for m in self.messages(inbox):
+                    if m.get('state') == 'new':
+                        body = m.get('body', '')
+                        line = dict((k, v) for k, v in m.items() if k != 'state')
+                        line['body'], line['more'] = body[:SHOW], max(0, len(body) - SHOW)
+                        self.out(json.dumps(line) + '\n')
+                        self.mark(inbox, m, 'delivered')
+                        n += 1
+                time.sleep(1)
+        except BrokenPipeError:
+            try:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), self.stdout.fileno())
+            except (OSError, ValueError, AttributeError):
+                pass
+        except Stop:
+            why = 'stopped'
+        finally:
+            for sig, h in old.items():
+                signal.signal(sig, h)
+        self.log('ended', [('messages', n), ('why', why)])
+        self.logged = True
+
+    def do_approve(self):
+        a = self.cfg['approve']
+        data = self.stdin.read(a['max_bytes'] + 1)
+        self.nin = len(data)
+        if len(data) > a['max_bytes']:
+            raise Refused('approval over %d bytes' % a['max_bytes'])
+        try:
+            req = json.loads(data.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            raise Refused('the approval is not JSON')
+        if not isinstance(req, dict):
+            raise Refused('the approval must be a JSON object')
+        self.context = [(k, req.get(k)) for k in ('match', 'tools', 'expires') if k in req]
+        extra = sorted(set(req) - {'match', 'tools', 'expires', 'reason', 'by', 'at'})
+        if extra:
+            raise Refused('unknown field %s' % ', '.join(repr(k)[:40] for k in extra))
+        now = self.now()
+        entry = {'match': check_match(req.get('match'), a), 'tools': check_tools(req.get('tools'), a),
+                 'expires': check_expires(req.get('expires'), a, now), 'by': self.cfg['peer'],
+                 'reason': check_reason(req.get('reason'), a), 'at': iso(now)}
+        logged = [('match', entry['match']), ('tools', entry['tools']), ('expires', entry['expires']),
+                  ('reason', entry['reason'])]
+        with Locked(a['file']):
+            current = read_array(a['file'])
+            if not self.log('ok', logged, require_syslog=True):
+                raise Refused('the system log is unavailable; approvals are never written unlogged', 1)
+            self.logged = True
+            try:
+                write_array(a['file'], current + [entry])
+            except OSError as e:
+                self.log('error', [('reason', 'approvals file not written: %s' % (e.strerror or e))])
+                raise Refused('the approvals file could not be written', 1)
+        self.out(json.dumps(entry) + '\n')
+
+
+def main(argv=None, environ=None, stdin=None, stdout=None, stderr=None, stat_fn=os.stat, syslog=None,
+         now=time.time, self_path=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    environ = os.environ if environ is None else environ
+    stdin = sys.stdin.buffer if stdin is None else stdin
+    stdout = sys.stdout.buffer if stdout is None else stdout
+    stderr = sys.stderr if stderr is None else stderr
+    self_path = self_path or os.path.abspath(__file__)
+
+    def err(msg):
+        try:
+            stderr.write('peer-gate: %s\n' % msg)
+            stderr.flush()
+        except (OSError, ValueError):
+            pass
+    request = environ.get('SSH_ORIGINAL_COMMAND')
+    word = first_word(request)
+    if len(argv) != 2 or argv[0] != '--config':
+        err('usage: peer-gate --config FILE (run as an SSH forced command)')
+        return 2
+    cfg_path = os.path.abspath(argv[1])
+    early = Audit('?', syslog or SyslogSocket(), None, now)   # the configuration is not trusted yet
+    problems = integrity_problems([self_path, cfg_path], stat_fn)
+    if problems:
+        early.record(word, 'refused', extra=[('reason', 'not safe to run: ' + '; '.join(problems))])
+        err('refusing to run: ' + '; '.join(problems))
+        return 2
+    try:
+        cfg = load_config(cfg_path)
+    except ConfigError as e:
+        early.record(word, 'refused', extra=[('reason', 'bad configuration: %s' % e)])
+        err('refusing to run: bad configuration: %s' % e)
+        return 2
+    audit = Audit(cfg['peer'], syslog or SyslogSocket(cfg['syslog_sockets']), cfg['log_file'], now)
+    os.umask(cfg['umask'])
+    gate = Gate(cfg, audit, stdin, stdout, err, now)
+    try:
+        verb, args = parse_request(request, cfg)
+    except Refused as e:
+        gate.verb = word
+        gate.log('refused', [('reason', e.reason)])
+        err('refused: ' + e.reason)
+        return e.code
+    return gate.run(verb, args)
+
+
+if __name__ == '__main__':
+    try:
+        code = main()
+    except KeyboardInterrupt:
+        code = 130
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    sys.exit(code)
