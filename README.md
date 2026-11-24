@@ -80,7 +80,7 @@ are refused (so typos show); any object may carry a `comment`.
 | `version` | `2` (optional) |
 | `roots.NAME.path` | the root's folder on the host where it lives (absolute, or `~/...` there) |
 | `roots.NAME.owner` | the user that owns it there; the mailbox tool refuses a root owned by anyone else |
-| `roots.NAME.mode` | folder mode, default `"0700"` (private). `"0750"` makes it group-readable (shared). Files get the same bits without x (`0600`, `0640`). A root more open than this is refused. |
+| `roots.NAME.mode` | folder mode, default `"0700"` (private). `"0750"` makes it group-readable (shared). `"2770"` is a root shared by a group (setgid: new folders and files take the root's group; files `0660`), the one special bit allowed. Files get the same bits without x (`0600`, `0640`). A root more open than this is refused. |
 | `roots.NAME.inboxes` | the agents with an inbox (`to-AGENT/`) in this root |
 | `roots.NAME.local_agent` | the agent that `send`, `wait` and `inbox` act for on that host (Hermes in `c75`) |
 | `roots.NAME.routes` | who may send to whom through this root: `{"from": A or [A...], "to": B or [B...]}`; every pair in the cross product is allowed. A pair may be routed through one root only. |
@@ -248,7 +248,8 @@ Its configuration (`examples/peer-gate.json`, root-owned):
 | Key | Meaning |
 | --- | --- |
 | `peer` | the peer's agent name (forced as `from` and as `by`) |
-| `root`, `mode` | the mailbox root (absolute) and its mode (default `0700`). The root must exist, belong to the user the gate runs as, and be no more open than `mode`. |
+| `root`, `mode` | the mailbox root (absolute) and its mode (default `0700`; `2770` for a root shared through a group). The root must exist, belong to `owner`, and be no more open than `mode`. |
+| `owner` | the user the root must belong to (default: the user the gate runs as). Set it when the gate runs as a dedicated user that shares the root through its group. |
 | `inbox` | the one inbox fetch, watch and mark-read may touch (default: the peer's) |
 | `verbs` | the verbs this key may use (default: deliver, fetch, watch, mark-read) |
 | `deliver` | `{"to": AGENT, "max_bytes": N}` |
@@ -463,16 +464,17 @@ These are the steps for this setup; nothing here has been run. The goal is two r
 sandbox host 192.0.2.10 (CT 103):
 
 * `c75`: user `c75`'s `/home/c75/mailbox`, unchanged, with its cc rule; and
-* `private`: `/home/overseer/mailbox-private`, owned by `overseer`, mode 0700, inboxes
-  `to-overseer` and `to-spec-author`, no cc.
+* `private`: `/srv/mailbox-private`, owned by `overseer`, group `mbox-private`, mode 2770 (setgid),
+  inboxes `to-overseer` and `to-spec-author`, no cc. Hermes (user `c75`) is not in the group.
 
-The overseer session runs there as user `overseer` (after its own migration) and reaches
-`private` locally. `spec-author` (on the Mac) reaches it over SSH as `overseer@192.0.2.10`
-through peer-gate. The sandbox tool, Hermes's `c75-mail` and the overseer's clone
-`c75-overseer/tools/agent-mailbox` stay as they are. Until step 8, the running sessions are
-untouched.
+The overseer session runs there as user `overseer` (after its own migration) and reaches `private`
+locally. `spec-author` (on the Mac) reaches it over SSH as the dedicated user `mailgate` through
+peer-gate. `mailgate`'s key sits in a root-owned file and its home is not the overseer's, so
+nothing `overseer` can write changes what that key does. The sandbox tool, Hermes's `c75-mail` and
+the overseer's clone `c75-overseer/tools/agent-mailbox` stay as they are. Until step 8, the running
+sessions are untouched.
 
-1. **Mac: test this repository.** `cd ~/repositories/agent-mailbox && git pull && python3 -I tests/run_tests.py`
+1. **Mac: test this repository.** `cd ~/repositories/agent-mailbox && python3 -I tests/run_tests.py`
    (also with `/usr/bin/python3`). Note the commit: `git rev-parse HEAD`.
 2. **Mac: a key for the peer-gate**, used only for this (the owner):
 
@@ -484,48 +486,56 @@ untouched.
    It has no passphrase because a background MCP server uses it. The forced command limits it to
    the gate's verbs.
 3. **CT 103, as root: a root-only copy of this repository and the gate.** Copy the repository at
-   the commit from step 1 to `/root/agent-mailbox` (any way that does not pass through a folder
-   another user can write). Compare `sha256sum /root/agent-mailbox/gate/peer-gate
-   /root/agent-mailbox/examples/peer-gate.json` with `shasum -a 256 gate/peer-gate
-   examples/peer-gate.json` on the Mac, then:
+   the commit from step 1 to `/root/agent-mailbox` (for example `scp -r` from the Mac straight to
+   root; not through a folder another user can write). Compare `sha256sum
+   /root/agent-mailbox/gate/peer-gate /root/agent-mailbox/examples/peer-gate.json` with
+   `shasum -a 256 gate/peer-gate examples/peer-gate.json` on the Mac, then:
 
    ```sh
    install -d -o root -g root -m 0755 /usr/local/libexec /etc/peer-gate
    install -o root -g root -m 0755 /root/agent-mailbox/gate/peer-gate /usr/local/libexec/peer-gate
    install -o root -g root -m 0644 /root/agent-mailbox/examples/peer-gate.json /etc/peer-gate/spec-author.json
    logger -t peer-gate -p auth.info 'peer-gate install check'
-   journalctl -t peer-gate -n 5 --no-pager      # or: grep peer-gate /var/log/auth.log
+   journalctl -t peer-gate -n 5 --no-pager
    ```
 
-   If the log line does not show, the container has no system log. Install one (for example
-   `rsyslog`) or the gate will refuse `approve`. `approve` is off in this configuration anyway.
-4. **CT 103, as root: the private root.**
+   If the log line does not show, the container has no system log; the gate then refuses
+   `approve` (off in this configuration anyway).
+4. **CT 103, as root: the group, the gate user and the private root.**
 
    ```sh
-   install -d -o overseer -g "$(id -gn overseer)" -m 0700 /home/overseer/mailbox-private \
-     /home/overseer/mailbox-private/to-overseer /home/overseer/mailbox-private/to-spec-author
-   sudo -u overseer env -u SSH_ORIGINAL_COMMAND /usr/local/libexec/peer-gate --config /etc/peer-gate/spec-author.json; echo "exit $?"
+   groupadd --system mbox-private
+   useradd --system --gid mbox-private --home-dir /var/lib/mailgate --create-home --shell /bin/sh mailgate
+   usermod -p '*' mailgate            # no password, not locked: key login only
+   usermod -aG mbox-private overseer
+   install -d -o overseer -g mbox-private -m 2770 /srv/mailbox-private \
+     /srv/mailbox-private/to-overseer /srv/mailbox-private/to-spec-author
+   runuser -u mailgate -- env -u SSH_ORIGINAL_COMMAND /usr/local/libexec/peer-gate --config /etc/peer-gate/spec-author.json; echo "exit $?"
    ```
 
-   The second command must print `peer-gate: refused: no command ...` and exit 2. If it says
+   The last command must print `peer-gate: refused: no command ...` and exit 2. If it says
    `refusing to run`, it names the file or folder that is not root-owned or is writable by others.
    (Some Debian systems make `/usr/local` group-writable by `staff`. If it names `/usr/local`,
    install the gate as `/usr/libexec/peer-gate` instead and use that path in step 5.)
-5. **CT 103, as root: authorize the key** (one line, the public key from step 2):
+5. **CT 103, as root: authorize the key for `mailgate` only**, in a root-owned file (one line, the
+   public key from step 2):
 
    ```sh
-   install -d -o overseer -g "$(id -gn overseer)" -m 0700 /home/overseer/.ssh
+   install -d -o root -g root -m 0755 /etc/ssh/authorized_keys
    printf '%s\n' 'command="/usr/local/libexec/peer-gate --config /etc/peer-gate/spec-author.json",restrict ssh-ed25519 AAAA...KEY... spec-author peer-gate' \
-     >> /home/overseer/.ssh/authorized_keys
-   chown overseer:"$(id -gn overseer)" /home/overseer/.ssh/authorized_keys
-   chmod 0600 /home/overseer/.ssh/authorized_keys
+     > /etc/ssh/authorized_keys/mailgate
+   chmod 0644 /etc/ssh/authorized_keys/mailgate
+   printf '%s\n' 'Match User mailgate' '    AuthorizedKeysFile /etc/ssh/authorized_keys/%u' > /etc/ssh/sshd_config.d/50-mailgate.conf
+   sshd -t && systemctl reload ssh
+   sshd -T -C user=mailgate,host=mac,addr=127.0.0.1 | grep -i authorizedkeysfile    # /etc/ssh/authorized_keys/%u
+   sshd -T -C user=root,host=mac,addr=127.0.0.1 | grep -i authorizedkeysfile        # unchanged for everyone else
    ```
 
 6. **Mac: try the gate.**
 
    ```sh
-   ssh -i ~/.ssh/agent-mailbox-peer -o IdentitiesOnly=yes -o BatchMode=yes overseer@192.0.2.10 fetch; echo "exit $?"   # nothing, exit 0
-   ssh -i ~/.ssh/agent-mailbox-peer -o IdentitiesOnly=yes -o BatchMode=yes overseer@192.0.2.10 ls; echo "exit $?"      # refused: unknown verb 'ls', exit 2
+   ssh -i ~/.ssh/agent-mailbox-peer -o IdentitiesOnly=yes -o BatchMode=yes mailgate@192.0.2.10 fetch; echo "exit $?"   # nothing, exit 0
+   ssh -i ~/.ssh/agent-mailbox-peer -o IdentitiesOnly=yes -o BatchMode=yes mailgate@192.0.2.10 ls; echo "exit $?"      # refused: unknown verb 'ls', exit 2
    ```
 
    Both show up in `journalctl -t peer-gate` on CT 103.
@@ -549,7 +559,7 @@ untouched.
      # Mac
      python3 -I ~/repositories/agent-mailbox/mac/agent_mailbox.py --config ~/.config/agent-mailbox/agents.json --as spec-author mail
      # CT 103, as c75 (Hermes's user): must fail with "Permission denied"
-     ls /home/overseer/mailbox-private
+     ls /srv/mailbox-private
      ```
 
 8. **Switch the sessions** (the owner, when the overseer is resumed on CT 103):
@@ -562,12 +572,18 @@ untouched.
      `env` `{"AGENT_MAILBOX_PUSH": "${AGENT_MAILBOX_PUSH:-0}"}`, started with the launcher.
    * In each session, the `presence` tool now shows both roots, and the startup notice is the
      usual channel notice.
-9. **Rollback:** put the old `args` and `env` back and restart. Then remove the `command=...`
-   line from `/home/overseer/.ssh/authorized_keys`. The `c75` root was never changed.
+9. **Rollback:** put the old `args` and `env` back and restart. Then remove
+   `/etc/ssh/authorized_keys/mailgate` and `/etc/ssh/sshd_config.d/50-mailgate.conf` and reload
+   ssh. The `c75` root was never changed.
 10. **Later, optional:** install the new mailbox tool in the sandbox ("Install: sandbox"). Then set
     `"tool_version": 2` for root `c75`, so the Claude sessions could also message each other
     through it if routes allow. Without a configuration in the sandbox, the new tool is still
     today's mailbox.
+11. **Later, if the owner turns on `approve`:** `install -d -o mailgate -g mbox-private -m 0750
+    /srv/peer-gate-approvals`, then `install -o mailgate -g mbox-private -m 0640 /dev/null
+    /srv/peer-gate-approvals/approvals.json` and write `[]` into it as mailgate. Use
+    `examples/peer-gate-approve.json`, and point the overseer's fence at that file. The overseer
+    can read its approvals but never write one.
 
 ## hermes-usage: Hermes's token use, with a what-if Opus cost
 

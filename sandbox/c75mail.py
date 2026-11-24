@@ -176,8 +176,11 @@ def _list(v, what, known, kind, star=False):
 
 
 def parse_mode(v, what):
-    if not isinstance(v, str) or not re.match(r'^0?[0-7]{3}$', v):
-        raise ConfigError('%s: mode must be an octal string such as "0700"' % what)
+    # "0700", "0750", ... or "2770": the setgid bit is the one special bit allowed, for a root shared by a
+    # group (new folders and files then take the root's group, so every member can read them)
+    if not isinstance(v, str) or not re.match(r'^(0?[0-7]{3}|2[0-7]{3})$', v):
+        raise ConfigError('%s: mode must be an octal string such as "0700" (or "2770" for a root shared by a group)'
+                          % what)
     m = int(v, 8)
     if m & 0o700 != 0o700:
         raise ConfigError('%s: mode %s must give the owner rwx' % (what, v))

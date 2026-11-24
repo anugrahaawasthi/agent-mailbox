@@ -30,6 +30,7 @@ import calendar, fcntl, json, os, re, secrets, shlex, signal, socket, stat, sys,
 
 ID_RE = re.compile(r'^\d{8}T\d{6}-[0-9a-f]{6}$')
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$')
+USER_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_.-]{0,31}$')
 SESSION_RE = re.compile(r'^[A-Za-z0-9_.-]{1,80}$')
 TOOL_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,39}$')
 EXPIRES_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
@@ -132,9 +133,11 @@ def _int(v, what, lo, hi):
     return v
 
 
-def _octal(v, what, lo=0, hi=0o777):
-    if not isinstance(v, str) or not re.match(r'^0?[0-7]{3}$', v) or not lo <= int(v, 8) <= hi:
-        raise ConfigError('%s must be an octal string such as "0700"' % what)
+def _octal(v, what, lo=0, hi=0o777, setgid=False):
+    # setgid: "2770" is also allowed (a root shared by a group); no other special bit ever is
+    pat = r'^(0?[0-7]{3}|2[0-7]{3})$' if setgid else r'^0?[0-7]{3}$'
+    if not isinstance(v, str) or not re.match(pat, v) or not lo <= (int(v, 8) & 0o777) <= hi:
+        raise ConfigError('%s must be an octal string such as "0700"%s' % (what, ' (or "2770")' if setgid else ''))
     return int(v, 8)
 
 
@@ -151,14 +154,19 @@ def load_config(path):
     except (OSError, ValueError) as e:
         raise ConfigError('cannot read %s: %s' % (path, e))
     _keys(c, 'the configuration', ('peer', 'root'),
-          ('mode', 'inbox', 'deliver', 'verbs', 'cc', 'watch_max_seconds', 'approve', 'audit', 'umask'))
+          ('owner', 'mode', 'inbox', 'deliver', 'verbs', 'cc', 'watch_max_seconds', 'approve', 'audit', 'umask'))
     out = {}
     for k in ('peer',):
         if not isinstance(c[k], str) or not NAME_RE.match(c[k]):
             raise ConfigError('peer must be an agent name')
     out['peer'] = c['peer']
     out['root'] = _abs(c['root'], 'root')
-    out['mode'] = _octal(c.get('mode', '0700'), 'mode', 0o700)
+    out['mode'] = _octal(c.get('mode', '0700'), 'mode', 0o700, setgid=True)
+    # owner: the user the mailbox root must belong to, when the gate runs as another user (a dedicated
+    # gate user sharing the root through its group); default: the user the gate runs as
+    out['owner'] = c.get('owner')
+    if out['owner'] is not None and (not isinstance(out['owner'], str) or not USER_RE.match(out['owner'])):
+        raise ConfigError('owner must be a user name')
     out['inbox'] = c.get('inbox', c['peer'])
     if not isinstance(out['inbox'], str) or not NAME_RE.match(out['inbox']):
         raise ConfigError('inbox must be an agent name')
@@ -630,8 +638,17 @@ class Gate:
             st = os.stat(self.cfg['root'])
         except FileNotFoundError:
             raise Refused('the mailbox root is not set up on this host', 1)
-        if st.st_uid != os.geteuid():
-            raise Refused('the mailbox root does not belong to the user this gate runs as', 1)
+        if self.cfg['owner'] is None:
+            if st.st_uid != os.geteuid():
+                raise Refused('the mailbox root does not belong to the user this gate runs as', 1)
+        else:
+            import pwd
+            try:
+                want = pwd.getpwnam(self.cfg['owner']).pw_uid
+            except KeyError:
+                raise Refused('the mailbox root\'s configured owner %s does not exist on this host' % self.cfg['owner'], 1)
+            if st.st_uid != want:
+                raise Refused('the mailbox root does not belong to its configured owner %s' % self.cfg['owner'], 1)
         if stat.S_IMODE(st.st_mode) & ~self.cfg['mode']:
             raise Refused('the mailbox root is more open than its configured mode', 1)
 

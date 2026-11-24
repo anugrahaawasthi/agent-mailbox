@@ -747,7 +747,7 @@ def config_checks():
     two = s.read_config(os.path.join(EXAMPLES, 'two-roots.json'))
     p = two.roots['private']
     ok('two-root example: the private root has no cc rules and copies nothing',
-       p.cc == () and all(p.copies(a, b) == [] for a, b in p.routes) and p.mode == 0o700 and p.owner == 'overseer')
+       p.cc == () and all(p.copies(a, b) == [] for a, b in p.routes) and p.mode == 0o2770 and p.owner == 'overseer')
     ok('... each pair routes through exactly one root', two.route('spec-author', 'overseer').name == 'private' and
        two.route('spec-author', 'hermes').name == 'c75' and two.route('hermes', 'overseer').name == 'c75' and
        two.route('overseer', 'spec-author').name == 'private' and two.route('hermes', 'hermes') is None)
@@ -826,7 +826,7 @@ def store_config_checks():
     with open(os.path.join(EXAMPLES, 'two-roots.json')) as f:
         c = json.load(f)
     c['roots']['c75'].update(path=c75, owner=ME, tool_version=2)
-    c['roots']['private'].update(path=priv, owner=ME)
+    c['roots']['private'].update(path=priv, owner=ME, mode='0700')   # these checks are about a private (0700) root
     c['roots']['shared'] = {'path': shared, 'owner': ME, 'mode': '0750', 'inboxes': ['scribe', 'reviewer', 'log'],
                             'local_agent': 'scribe',
                             'routes': [{'from': 'scribe', 'to': 'reviewer'}, {'from': 'reviewer', 'to': 'scribe'}],
@@ -881,6 +881,28 @@ def store_config_checks():
     os.chmod(priv, 0o700)
     ok('a root more open than its configured mode is refused, with the fix', p.returncode == 2 and
        'more open than the configured 0700' in p.stderr and 'chmod 0700' in p.stderr)
+    # a root shared by a group (setgid "2770"): the server's private root, shared by the overseer and the gate user
+    sg = os.path.join(base, 'sgroup')
+    os.makedirs(sg)
+    os.chmod(sg, 0o2770)
+    c2 = json.loads(json.dumps(c))
+    c2['roots'] = {'sgroup': {'path': sg, 'owner': ME, 'mode': '2770', 'inboxes': ['scribe', 'reviewer'],
+                              'local_agent': 'scribe',
+                              'routes': [{'from': 'scribe', 'to': 'reviewer'}, {'from': 'reviewer', 'to': 'scribe'}]}}
+    c2['agents'] = {'scribe': {}, 'reviewer': {}}
+    p = T(write_json(os.path.join(base, 'sgroup.json'), c2), '--root', 'sgroup', 'send', 'shared draft')
+    gid = p.stdout.split()[1] if p.returncode == 0 else 'x'
+    ok('a root shared by a group ("2770"): accepted; new folders keep setgid (2770), files are 0660',
+       p.returncode == 0 and mode_of(sg) == 0o2770 and mode_of(sg + '/to-reviewer') == 0o2770 and
+       mode_of('%s/to-reviewer/%s.json' % (sg, gid)) == 0o660)
+    for bad in ('4770', '1770', '02770', '6770'):
+        c2['roots']['sgroup']['mode'] = bad
+        p = T(write_json(os.path.join(base, 'sgroup-bad.json'), c2), '--root', 'sgroup', 'list')
+        ok('mode %s refused: setgid is the only special bit allowed' % bad, p.returncode == 2 and 'mode must be' in p.stderr)
+    c2['roots']['sgroup']['mode'] = '0770'
+    p = T(write_json(os.path.join(base, 'sgroup-0770.json'), c2), '--root', 'sgroup', 'list')
+    ok('a setgid root configured as 0770 is refused as more open, with the fix', p.returncode == 2 and
+       'more open than the configured 0770' in p.stderr)
     c['roots']['private']['owner'] = 'root'
     p = T(write_json(os.path.join(base, 'owner.json'), c), '--root', 'private', 'list')
     ok('a root that does not belong to its configured owner is refused', p.returncode == 2 and
@@ -1304,6 +1326,33 @@ def gate_checks():
         first = f.readline().strip()
     ok('as installed: executable, #!/usr/bin/python3 -I, standard library only', os.access(GATE, os.X_OK) and
        first == '#!/usr/bin/python3 -I')
+    print('# ... a root owned by another user and shared through a group (a dedicated gate user)')
+    sg = os.path.join(base, 'shared-root')
+    os.makedirs(sg)
+    os.chmod(sg, 0o2770)
+    def scfg(**kw):
+        c = {'peer': 'spec-author', 'root': sg, 'owner': ME, 'mode': '2770', 'umask': '007',
+             'deliver': {'to': 'overseer', 'max_bytes': 2048}, 'verbs': ['deliver', 'fetch', 'mark-read'],
+             'audit': {'file': flog}}
+        c.update(kw)
+        return write_json(os.path.join(base, 'gate-shared.json'), c)
+    code, out, err = G('deliver', b'to the overseer, through the group', cfg=scfg())
+    sid = out.strip()
+    ok('owner + "2770" + umask 007: delivered; the inbox keeps setgid, the message is 0660 (the owner can read it)',
+       code == 0 and mode_of(sg + '/to-overseer') == 0o2770 and mode_of('%s/to-overseer/%s.json' % (sg, sid)) == 0o660)
+    code, out, err = G('deliver', b'x', cfg=scfg(owner='root'))
+    ok('a root that does not belong to the configured owner: refused, nothing written', code == 1 and
+       'does not belong to its configured owner root' in err and len(files(sg + '/to-overseer')) == 1)
+    code, out, err = G('deliver', b'x', cfg=scfg(owner='no-such-user-c75'))
+    ok('a configured owner that does not exist: refused', code == 1 and 'does not exist on this host' in err)
+    code, out, err = G('deliver', b'x', cfg=scfg(owner='bad name'))
+    ok('a malformed owner: bad configuration', code == 2 and 'owner must be a user name' in err)
+    for bad in ('4770', '1700', '02770'):
+        code, out, err = G('deliver', b'x', cfg=scfg(mode=bad))
+        ok('gate mode %s: bad configuration (setgid is the only special bit allowed)' % bad, code == 2 and
+           'mode must be an octal string' in err)
+    code, out, err = G('deliver', b'x', cfg=scfg(owner=None))
+    ok('no owner configured: the root must belong to the user the gate runs as (as before)', code == 0)
     for f in ('peer-gate.json', 'peer-gate-approve.json'):
         ok('example %s parses' % f, pg.load_config(os.path.join(EXAMPLES, f))['peer'] == 'spec-author')
 

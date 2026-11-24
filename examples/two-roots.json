@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "comment": "Two roots on the sandbox host 192.0.2.10: user c75's shared mailbox (root c75, with the clean-room cc rule) and a private channel between the two Claude sessions in user overseer's home (root private, no cc rules), which Hermes (user c75) cannot read. Each machine keeps its own copy of this file and uses only its own agent's transports; on the overseer's host the hermes deliverer is ~/c75-overseer/tools/hermes.py.",
+  "comment": "Two roots on the sandbox host 192.0.2.10: user c75's shared mailbox (root c75, with the clean-room cc rule) and a private channel between the two Claude sessions in /srv/mailbox-private (root private, no cc rules), owned by user overseer and shared with the gate user mailgate through group mbox-private (setgid), which Hermes (user c75) cannot read. Each machine keeps its own copy of this file and uses only its own agent's transports; on the overseer's host the hermes deliverer is ~/c75-overseer/tools/hermes.py.",
   "roots": {
     "c75": {
       "path": "/home/c75/mailbox",
@@ -19,9 +19,9 @@
     },
     "private": {
       "comment": "Nothing in this root is copied anywhere.",
-      "path": "/home/overseer/mailbox-private",
+      "path": "/srv/mailbox-private",
       "owner": "overseer",
-      "mode": "0700",
+      "mode": "2770",
       "inboxes": ["overseer", "spec-author"],
       "routes": [
         {"from": "overseer", "to": "spec-author"},
@@ -44,7 +44,7 @@
     "spec-author": {
       "transports": {
         "c75": {"type": "ssh", "target": "c75@192.0.2.10"},
-        "private": {"type": "gate", "target": "overseer@192.0.2.10",
+        "private": {"type": "gate", "target": "mailgate@192.0.2.10",
                     "options": ["-i", "~/.ssh/agent-mailbox-peer", "-o", "IdentitiesOnly=yes"]}
       },
       "instructions": "Everything between you and Hermes is copied to the overseer (its clean-room record): send facts and requirements only, never code or how another project did something."

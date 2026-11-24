@@ -1,8 +1,10 @@
 {
-  "comment": "peer-gate configuration for spec-author on the overseer's host. Install as /etc/peer-gate/spec-author.json, owned by root, mode 0644.",
+  "comment": "peer-gate configuration for spec-author on the overseer's host. Install as /etc/peer-gate/spec-author.json, owned by root, mode 0644. The gate runs as the dedicated user mailgate (group mbox-private); the root belongs to overseer and is shared through that group (setgid 2770), and umask 007 keeps the messages group-readable.",
   "peer": "spec-author",
-  "root": "/home/overseer/mailbox-private",
-  "mode": "0700",
+  "root": "/srv/mailbox-private",
+  "owner": "overseer",
+  "mode": "2770",
+  "umask": "007",
   "inbox": "spec-author",
   "verbs": ["deliver", "fetch", "watch", "mark-read"],
   "deliver": {"to": "overseer", "max_bytes": 262144},
