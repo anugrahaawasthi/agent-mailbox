@@ -660,7 +660,7 @@ program that runs the remote command, or, for a peer-gate key, the forced comman
   links, expiry too long or past, wrong tools, unknown fields), atomic writes, the audit log
   (through a real Unix socket, and with the system log down), and the optional log file.
 * **Backward compatibility:** the new client with the deployed tool (kept in `tests/legacy/v1`,
-  sha256 `782047b1...`), the original client and channel server with the new tool, today's files
+  sha256 `02dcf735...`), the original client and channel server with the new tool, today's files
   read by the configured tool and the gate, a flat config file, and the unchanged instructions
   and help text.
 * **hermes-usage:** number formatting, the cost math with fixed prices, the reasoning-token rule,

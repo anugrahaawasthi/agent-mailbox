@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-# SPDX-License-Identifier: LicenseRef-Pending
+# SPDX-License-Identifier: Apache-2.0
 """peer-gate: a restricted mailbox endpoint for one peer, run as an SSH forced command.
 
   ~/.ssh/authorized_keys of the user that owns the mailbox root:

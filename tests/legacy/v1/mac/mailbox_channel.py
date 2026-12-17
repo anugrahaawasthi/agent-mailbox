@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-Pending
+# SPDX-License-Identifier: Apache-2.0
 """agent-mailbox channel: an MCP server (stdio) that pushes one Claude Code session's mailbox
 messages into that session, using Claude Code channels (research preview), and gives the session
 tools to send to Hermes and to read the mailbox.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-Pending
+# SPDX-License-Identifier: Apache-2.0
 """Mailbox between the sandbox Hermes (and its sub-agents), the overseer and the spec author
 (spec-author); both are Claude sessions on the owner's Mac.
 

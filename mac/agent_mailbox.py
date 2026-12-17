@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-Pending
+# SPDX-License-Identifier: Apache-2.0
 """Client for agent-mailbox: one agent's view of the mailbox roots it can reach (locally, over
 SSH, or through a peer-gate).
 

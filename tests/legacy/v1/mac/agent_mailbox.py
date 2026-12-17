@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-Pending
+# SPDX-License-Identifier: Apache-2.0
 """Mac-side client for the sandbox mailbox (sandbox/c75mail.py), reached over SSH.
 
   agent_mailbox.py [--as NAME] watch [--max-minutes M]   one block per new message for NAME (for

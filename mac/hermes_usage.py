@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-Pending
+# SPDX-License-Identifier: Apache-2.0
 """hermes-usage: token use of the sandbox Hermes agent, per session, with a what-if column for
 what the same token counts would cost on the Claude Opus API.
 

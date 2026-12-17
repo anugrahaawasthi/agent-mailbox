@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-Pending
+# SPDX-License-Identifier: Apache-2.0
 """Self-contained tests: no network, no SSH, no Claude Code. Every mailbox lives in a throwaway
 folder (C75_MAILBOX, or the paths of a throwaway configuration) and the Mac side runs the mailbox
 tool locally (AGENT_MAILBOX_LOCAL_TOOL, transport local). SSH is simulated by a small local
@@ -1362,8 +1362,8 @@ def gate_checks():
 def compat_checks():
     print('# backward compatibility: the original tools, layout and settings')
     with open(V1_TOOL, 'rb') as f:
-        ok('tests/legacy/v1 holds the deployed mailbox tool (sha256 782047b1...)',
-           hashlib.sha256(f.read()).hexdigest().startswith('782047b1'))
+        ok('tests/legacy/v1 holds the deployed mailbox tool (sha256 02dcf735...)',
+           hashlib.sha256(f.read()).hexdigest().startswith('02dcf735'))
     B = fresh('compat-new-client')
 
     def OLD(*args, stdin=None):
