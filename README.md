@@ -553,7 +553,7 @@ untouched.
      ```
 
 8. **Switch the sessions** (the owner, when the overseer is resumed on CT 103):
-   * Mac, `~/repositories/your-project/.mcp.json`, entry `agent-mailbox`:
+   * Mac, `~/your-project/.mcp.json`, entry `agent-mailbox`:
      `"args": ["-I", "/path/to/agent-mailbox/mac/mailbox_channel.py", "--config", "~/.config/agent-mailbox/agents.json", "--as", "spec-author"]`,
      and `env` only `{"AGENT_MAILBOX_PUSH": "${AGENT_MAILBOX_PUSH:-0}"}`. Restart the session with
      `mac/claude-with-mailbox --resume <session>`.
